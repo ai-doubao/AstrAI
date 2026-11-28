@@ -10,12 +10,15 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from astrai.extension.kernel.swiglu import swiglu as fused_swiglu
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.runtime.context import op_context
+from astrai.extension.runtime.loader import get_module, is_available
 from astrai.extension.runtime.operation import (
     ExplicitSelectionError,
     OpDispatcher,
     OpSpec,
 )
+
+_CUDA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def _torch_swiglu(up: Tensor, gate: Tensor) -> Tensor:
@@ -94,6 +97,29 @@ _swiglu_dispatcher = SwiGLUDispatcher()
 
 def swiglu(up: Tensor, gate: Tensor) -> Tensor:
     """Apply SiLU gating through the selected forward and autograd path."""
+    if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        choice, _ = op_context.choice("swiglu")
+        if choice == "torch" or choice is _torch_swiglu:
+            return _torch_swiglu(up, gate)
+        if (
+            choice is None
+            or choice == "auto"
+            or choice == "cuda"
+            or choice is fused_swiglu
+        ):
+            if (
+                up.device.type == "cuda"
+                and up.dtype in _CUDA_DTYPES
+                and up.shape == gate.shape
+                and up.device == gate.device
+                and up.dtype == gate.dtype
+                and up.is_contiguous()
+                and gate.is_contiguous()
+                and is_available("swiglu")
+            ):
+                return get_module("swiglu").swiglu(up, gate)
+            if choice is None or choice == "auto":
+                return _torch_swiglu(up, gate)
     return _swiglu_dispatcher.dispatch(up, gate)(up, gate)
 
 

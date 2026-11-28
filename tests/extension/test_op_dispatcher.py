@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 import torch
 
 from astrai.extension import (
@@ -58,3 +59,60 @@ def test_attention_spec_checks_all_projected_inputs_for_backward():
     spec = AttentionDispatcher().build_spec(q, k, v, None, False)
     assert spec.needs_backward
     assert spec.phase == "train"
+
+
+def test_context_choice_matches_snapshot_across_scopes_and_env(monkeypatch):
+    from astrai.extension import set_op
+    from astrai.extension.runtime import context
+
+    monkeypatch.setattr(context, "_process_choices", None)
+    monkeypatch.setenv("ASTR_OPS", "rotary=torch")
+    assert op_context.choice("rotary") == ("torch", "env")
+    assert op_context.choice("swiglu") == (None, "chain")
+
+    with op_backend(swiglu="torch"):
+        assert op_context.choice("swiglu") == ("torch", "context")
+        assert op_context.choice("rotary") == ("torch", "env")
+        snap = snapshot_op_selection()
+
+    set_op("rotary", "cuda")
+    assert op_context.choice("rotary") == ("cuda", "env")
+    with use_op_selection(snap):
+        assert op_context.choice("rotary") == ("torch", "env")
+        assert op_context.choice("swiglu") == ("torch", "context")
+
+
+@pytest.mark.cuda
+def test_inference_mode_dispatch_preserves_strict_errors_and_numerics():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from astrai.extension import ExplicitSelectionError, apply_rotary_emb
+    from astrai.extension.runtime.loader import is_available
+
+    up = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn_like(up)
+    with torch.inference_mode():
+        if is_available("swiglu"):
+            with op_backend(swiglu="cuda"):
+                out = swiglu(up, gate)
+            torch.testing.assert_close(
+                out.float(),
+                (up.float() * torch.nn.functional.silu(gate.float())),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+        with op_backend(swiglu="cuda"):
+            with pytest.raises(ExplicitSelectionError):
+                swiglu(up.T, gate.T)
+
+        x = torch.randn(1, 4, 2, 16, device="cuda", dtype=torch.bfloat16)
+        freqs = torch.randn(1, 4, 8, 2, device="cuda", dtype=torch.float32)
+        if is_available("rotary_emb"):
+            with op_backend(rotary="cuda"):
+                rot = apply_rotary_emb(x, freqs)
+            with op_backend(rotary="torch"):
+                ref = apply_rotary_emb(x, freqs)
+            torch.testing.assert_close(rot.float(), ref.float(), atol=2e-2, rtol=1e-2)
+        with op_backend(rotary="cuda"):
+            with pytest.raises(ExplicitSelectionError):
+                apply_rotary_emb(x.cpu(), freqs.cpu())

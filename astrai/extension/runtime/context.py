@@ -59,21 +59,35 @@ class OpSelection:
     choices: Tuple[Tuple[str, Any], ...] = ()
     process_choices: Optional[Tuple[Tuple[str, str], ...]] = None
 
+    def _choices_map(self) -> Dict[str, Any]:
+        cached = self.__dict__.get("_choices_cache")
+        if cached is None:
+            cached = dict(self.choices)
+            object.__setattr__(self, "_choices_cache", cached)
+        return cached
+
+    def _process_map(self) -> Dict[str, str]:
+        cached = self.__dict__.get("_process_cache")
+        if cached is None:
+            cached = dict(self.process_choices or ())
+            object.__setattr__(self, "_process_cache", cached)
+        return cached
+
     def get(self, operation: str) -> Optional[Any]:
-        return dict(self.choices).get(operation)
+        return self._choices_map().get(operation)
 
     def choice(self, operation: str) -> Tuple[Optional[Any], str]:
-        value = self.get(operation)
+        value = self._choices_map().get(operation)
         if value is not None:
             return value, "context"
-        value = self.process().get(operation)
+        value = self._process_map().get(operation)
         return (value, "env") if value is not None else (None, "chain")
 
     def process(self) -> Dict[str, str]:
-        return dict(self.process_choices or ())
+        return dict(self._process_map())
 
     def with_choices(self, choices: Mapping[str, Any]) -> "OpSelection":
-        merged = dict(self.choices)
+        merged = dict(self._choices_map())
         merged.update(choices)
         return OpSelection(tuple(merged.items()), self.process_choices)
 
@@ -88,6 +102,21 @@ class OpContext:
 
     def _state(self) -> OpSelection:
         return self._current.get() or OpSelection()
+
+    def choice(self, operation: str) -> Tuple[Optional[Any], str]:
+        state = self._current.get()
+        if state is not None:
+            value = state._choices_map().get(operation)
+            if value is not None:
+                return value, "context"
+            if state.process_choices is not None:
+                value = state._process_map().get(operation)
+                return (value, "env") if value is not None else (None, "chain")
+        process = _process_choices
+        if process is None:
+            process = _seed_process()
+        value = process.get(operation)
+        return (value, "env") if value is not None else (None, "chain")
 
     def snapshot(self) -> OpSelection:
         state = self._state()

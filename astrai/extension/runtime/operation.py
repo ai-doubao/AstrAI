@@ -53,9 +53,10 @@ class OpDispatcher(Generic[SpecT], ABC):
 
     def dispatch(self, *args: Any, explicit: Any = None, **kwargs: Any) -> Any:
         spec = self.build_spec(*args, **kwargs)
-        choice, origin = op_context.snapshot().choice(self.operation)
         if explicit is not None:
             choice, origin = explicit, "explicit"
+        else:
+            choice, origin = op_context.choice(self.operation)
         if isinstance(choice, str) and choice == "auto":
             choice, origin = None, "chain"
         return self.select(spec, choice, origin, *args, **kwargs)

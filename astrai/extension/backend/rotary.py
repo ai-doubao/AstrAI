@@ -16,7 +16,8 @@ import torch
 from torch import Tensor
 
 from astrai.extension.kernel.rotary import rotary_emb as _cuda_rotary
-from astrai.extension.runtime.loader import is_available
+from astrai.extension.runtime.context import op_context
+from astrai.extension.runtime.loader import get_module, is_available
 from astrai.extension.runtime.operation import (
     ExplicitSelectionError,
     OpDispatcher,
@@ -117,6 +118,35 @@ def apply_rotary_emb(x: Tensor, freqs_cis: Tensor) -> Tensor:
     Returns:
         [batch, seq_len, n_heads, head_dim] (bf16)
     """
+    if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        choice, _ = op_context.choice("rotary")
+        if choice == "torch" or choice is _torch_apply:
+            return _torch_apply(x, freqs_cis)
+        if (
+            choice is None
+            or choice == "auto"
+            or choice == "cuda"
+            or choice is _cuda_rotary
+        ):
+            head_dim = x.shape[-1] if x.ndim else 0
+            if (
+                x.device.type == "cuda"
+                and x.dtype == torch.bfloat16
+                and x.ndim in (3, 4)
+                and head_dim > 0
+                and head_dim % 4 == 0
+                and x.stride(-1) == 1
+                and freqs_cis.device == x.device
+                and freqs_cis.dtype == torch.float32
+                and not freqs_cis.requires_grad
+                and freqs_cis.shape == (*x.shape[:-2], head_dim // 2, 2)
+                and is_available("rotary_emb")
+            ):
+                if not freqs_cis.is_contiguous():
+                    freqs_cis = freqs_cis.contiguous()
+                return get_module("rotary_emb").rotary_emb(x, freqs_cis)
+            if choice is None or choice == "auto":
+                return _torch_apply(x, freqs_cis)
     return _rotary_dispatcher.dispatch(x, freqs_cis)(x, freqs_cis)
 
 
