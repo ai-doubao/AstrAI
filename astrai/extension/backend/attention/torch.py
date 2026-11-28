@@ -162,6 +162,99 @@ def _storage_byte_range(tensor: Tensor):
     return start, start + storage.nbytes()
 
 
+def _has_cache_alias(q: Tensor, k: Tensor, v: Tensor, kc: Tensor, vc: Tensor) -> bool:
+    """Return True if any input aliases a cache or the two caches overlap."""
+    spans = [_storage_byte_range(t) for t in (q, k, v)]
+    for cache in (kc, vc):
+        begin, end = _storage_byte_range(cache)
+        if any(begin < hi and lo < end for lo, hi in spans):
+            return True
+        spans.append((begin, end))
+    return False
+
+
+def _try_direct_prefill(
+    q, kc, vc, k, v, pages, offsets, page_rows, causal, dense
+) -> Optional[Tensor]:
+    """Write K/V to disjoint physical pages and attend directly on input K/V.
+
+    Applies when every request starts with zero cached history, no mask is
+    present, and all written physical pages are distinct across requests.
+    Returns None without modifying either cache when fallback is needed.
+    """
+    batch = len(offsets) - 1
+    page_size = kc.size(1)
+    q_lens = [offsets[i + 1] - offsets[i] for i in range(batch)]
+    if any(n <= 0 for n in q_lens):
+        return None
+    max_len = max(q_lens)
+    max_blocks = page_rows.size(1)
+    equal_len = q_lens.count(q_lens[0]) == batch
+
+    if equal_len:
+        active_vals = page_rows.reshape(-1)
+    else:
+        row_blocks = torch.tensor(
+            [(n + page_size - 1) // page_size for n in q_lens], dtype=torch.int64
+        )
+        active_mask = torch.arange(max_blocks, dtype=torch.int64).unsqueeze(
+            0
+        ) < row_blocks.unsqueeze(1)
+        active_vals = page_rows[active_mask]
+
+    if active_vals.min().item() < 0 or active_vals.max().item() >= kc.size(0):
+        raise ValueError("page index outside cache")
+
+    # Every written physical page must be distinct so batched writes never race
+    # or overwrite another request's entries out of order.
+    if len(set(active_vals.tolist())) != active_vals.numel():
+        return None
+
+    if _has_cache_alias(q, k, v, kc, vc):
+        return None
+
+    if equal_len and max_len % page_size == 0:
+        page_idx = pages[:, :max_blocks].reshape(-1).long()
+        kc[page_idx] = k.reshape(batch * max_blocks, page_size, kc.size(2), kc.size(3))
+        vc[page_idx] = v.reshape(batch * max_blocks, page_size, vc.size(2), vc.size(3))
+    elif equal_len:
+        pos = torch.arange(max_len, device=q.device)
+        slots = (
+            pages[:, pos // page_size].long() * page_size + (pos % page_size)
+        ).reshape(-1)
+        kc.flatten(0, 1).index_copy_(0, slots, k)
+        vc.flatten(0, 1).index_copy_(0, slots, v)
+    else:
+        slot_chunks = []
+        for i, n in enumerate(q_lens):
+            pos = torch.arange(n, device=q.device)
+            slot_chunks.append(
+                pages[i, pos // page_size].long() * page_size + (pos % page_size)
+            )
+        slots = torch.cat(slot_chunks)
+        kc.flatten(0, 1).index_copy_(0, slots, k)
+        vc.flatten(0, 1).index_copy_(0, slots, v)
+
+    if equal_len:
+        return dense(
+            q.reshape(batch, max_len, q.size(1), q.size(2)),
+            k.reshape(batch, max_len, k.size(1), k.size(2)),
+            v.reshape(batch, max_len, v.size(1), v.size(2)),
+            None,
+            causal,
+        ).reshape_as(q)
+
+    output = []
+    for i in range(batch):
+        start, end = offsets[i], offsets[i + 1]
+        output.append(
+            dense(
+                q[None, start:end], k[None, start:end], v[None, start:end], None, causal
+            )[0]
+        )
+    return torch.cat(output)
+
+
 def _try_batched_decode(q, kc, vc, k, v, page_rows, length) -> Optional[Tensor]:
     """Append and attend through cache views for disjoint, evenly spaced rows.
 
@@ -190,12 +283,8 @@ def _try_batched_decode(q, kc, vc, k, v, page_rows, length) -> Optional[Tensor]:
 
     # Batched appends must not change inputs or another cache before it is read.
     # Keep request-ordered execution for Q/K/V-cache and K-cache/V-cache aliases.
-    spans = [_storage_byte_range(t) for t in (q, k, v)]
-    for cache in (kc, vc):
-        begin, end = _storage_byte_range(cache)
-        if any(begin < hi and lo < end for lo, hi in spans):
-            return None
-        spans.append((begin, end))
+    if _has_cache_alias(q, k, v, kc, vc):
+        return None
 
     page_size = kc.size(1)
     first_token = first_page * page_size
@@ -287,6 +376,27 @@ def forward_cache(
     ):
         raise ValueError("invalid request-local paged mask")
     page_rows = None
+    can_try_direct_prefill = (
+        mask is None
+        and not torch.is_grad_enabled()
+        and q.device.type in ("cpu", "cuda")
+        and q.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and all(n == 0 for n in lengths)
+    )
+    if can_try_direct_prefill:
+        q_lens = [offsets[i + 1] - offsets[i] for i in range(len(lengths))]
+        max_len = max(q_lens, default=0)
+        if max_len > pages.size(1) * size:
+            raise ValueError("request exceeds cache capacity")
+        if max_len > 1 and all(n > 0 for n in q_lens):
+            max_blocks = (max_len + size - 1) // size
+            page_rows = pages[:, :max_blocks].cpu()
+            out = _try_direct_prefill(
+                q, kc, vc, k, v, pages, offsets, page_rows, causal, dense
+            )
+            if out is not None:
+                return out.reshape(original)
+
     can_try_batched_decode = (
         qs is None
         and mask is None
@@ -311,8 +421,9 @@ def forward_cache(
         length = n + offsets[i + 1] - offsets[i]
         if n < 0 or length > pages.size(1) * size:
             raise ValueError("request exceeds cache capacity")
-        active = pages[i, : (length + size - 1) // size]
-        row = page_rows[i] if page_rows is not None else active
+        blocks = (length + size - 1) // size
+        active = pages[i, :blocks]
+        row = page_rows[i, :blocks] if page_rows is not None else active
         if any(page < 0 or page >= kc.size(0) for page in row.tolist()):
             raise ValueError("page index outside cache")
         pos = torch.arange(length, device=q.device)

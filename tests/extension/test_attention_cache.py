@@ -119,6 +119,120 @@ def test_torch_decode_with_spaced_cache_rows(device, regular):
     torch.testing.assert_close(vc, expected_v, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("page_size", [1, 16])
+@pytest.mark.parametrize("ragged", [False, True])
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)]
+)
+@torch.inference_mode()
+def test_torch_zero_history_prefill_reads_input_kv_directly(device, page_size, ragged):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    torch.manual_seed(51)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float64
+    q_lens = [5, 19, 32] if ragged else [16, 16, 16]
+    batch = len(q_lens)
+    max_blocks = (max(q_lens) + page_size - 1) // page_size
+    cols = max_blocks + 2
+    num_pages = batch * cols + 4
+    kc = torch.full(
+        (num_pages, page_size, 2, 32), float("nan"), device=device, dtype=dtype
+    )
+    vc = torch.full_like(kc, float("nan"))
+    free = iter(torch.randperm(num_pages).tolist())
+    rows = []
+    for n in q_lens:
+        need = (n + page_size - 1) // page_size
+        rows.append([next(free) for _ in range(need)] + [-1] * (cols - need))
+    pages = torch.tensor(rows, device=device, dtype=torch.int32)
+    past = torch.zeros(batch, device=device, dtype=torch.int32)
+    total = sum(q_lens)
+    q = torch.randn(total, 6, 32, device=device, dtype=dtype)
+    k = torch.randn(total, 2, 32, device=device, dtype=dtype)
+    v = torch.randn(total, 2, 32, device=device, dtype=dtype)
+    offsets = torch.tensor(
+        [0, *torch.tensor(q_lens).cumsum(0).tolist()], device=device, dtype=torch.int32
+    )
+    expected_k, expected_v = kc.clone(), vc.clone()
+    ref_out = []
+    for i, n in enumerate(q_lens):
+        a, b = int(offsets[i]), int(offsets[i + 1])
+        pos = torch.arange(n, device=device)
+        slots = pages[i, pos // page_size].long() * page_size + (pos % page_size)
+        expected_k.flatten(0, 1)[slots] = k[a:b]
+        expected_v.flatten(0, 1)[slots] = v[a:b]
+        kk = k[a:b].repeat_interleave(3, dim=1).transpose(0, 1).double()
+        vv = v[a:b].repeat_interleave(3, dim=1).transpose(0, 1).double()
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q[a:b].transpose(0, 1).double(), kk, vv, is_causal=True
+        ).transpose(0, 1)
+        ref_out.append(ref)
+    if ragged:
+        qin, kin, vin, qs = q, k, v, offsets
+    else:
+        qin, kin, vin = (t.unflatten(0, (batch, q_lens[0])) for t in (q, k, v))
+        qs = None
+    with op_backend(attention="torch"):
+        actual = attention(
+            qin,
+            kin,
+            vin,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=past,
+            page_table=pages,
+            cu_seqlens_q=qs,
+            is_causal=True,
+        ).reshape_as(q)
+    tol = 0.02 if device == "cuda" else 1e-10
+    torch.testing.assert_close(actual.double(), torch.cat(ref_out), rtol=tol, atol=tol)
+    assert torch.equal(kc.view(torch.int16), expected_k.view(torch.int16))
+    assert torch.equal(vc.view(torch.int16), expected_v.view(torch.int16))
+
+
+@torch.inference_mode()
+def test_torch_zero_history_prefill_rejects_invalid_page_before_write():
+    kc, vc = [torch.zeros(4, 2, 1, 4) for _ in range(2)]
+    q = torch.ones(2, 3, 1, 4)
+    with (
+        op_backend(attention="torch"),
+        pytest.raises(ValueError, match="page index outside cache"),
+    ):
+        attention(
+            q,
+            q,
+            q,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=torch.zeros(2, dtype=torch.int32),
+            page_table=torch.tensor([[0, 1], [2, 4]], dtype=torch.int32),
+            is_causal=True,
+        )
+    assert not kc.any() and not vc.any()
+
+
+@torch.inference_mode()
+def test_torch_zero_history_prefill_falls_back_on_shared_write_page():
+    kc, vc = [torch.zeros(3, 2, 1, 1) for _ in range(2)]
+    q = k = torch.zeros(2, 2, 1, 1)
+    v = torch.tensor([[[[1.0]], [[3.0]]], [[[5.0]], [[7.0]]]])
+    # Both requests write page 0: request-ordered writes leave row 1's values in page 0,
+    # while row 0 attends its own values before row 1 overwrites them.
+    with op_backend(attention="torch"):
+        out = attention(
+            q,
+            k,
+            v,
+            k_cache=kc,
+            v_cache=vc,
+            cache_seqlens=torch.zeros(2, dtype=torch.int32),
+            page_table=torch.tensor([[0], [0]], dtype=torch.int32),
+            is_causal=True,
+        )
+    torch.testing.assert_close(out.flatten(), torch.tensor([1.0, 2.0, 5.0, 6.0]))
+    torch.testing.assert_close(vc[0].flatten(), torch.tensor([5.0, 7.0]))
+
+
 @torch.inference_mode()
 def test_torch_decode_preserves_writes_visible_in_request_order():
     # Row 1 overwrites row 0's history after row 0 has consumed it.
