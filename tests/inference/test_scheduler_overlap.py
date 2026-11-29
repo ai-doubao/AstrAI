@@ -246,6 +246,81 @@ def test_overlap_loop_matches_synchronous_tokens(cpu_device):
         scheduler.stop()
 
 
+def test_overlap_with_frequency_penalty_matches_sync_and_reuses_counts(cpu_device):
+    """Frequency-penalized decode overlaps safely and updates counts incrementally."""
+    cfg = make_rollout_config(max_position_embeddings=64)
+    model = AutoRegressiveLM(cfg).to(device=cpu_device, dtype=torch.bfloat16).eval()
+    tokenizer = FakeTokenizer()
+    tokenizer.eos_token_id = None
+    prompts = ["a" * 8, "b" * 8, "c" * 8]
+
+    def run_online(enable_overlap: bool):
+        core = EngineCore(
+            model=model,
+            tokenizer=tokenizer,
+            max_batch_size=8,
+            max_seq_len=64,
+            enable_overlap=enable_overlap,
+            generation_config={"eos_token_id": []},
+        )
+        stream: Dict = {}
+        lock = threading.Lock()
+        done: Dict = {}
+
+        def sink(events):
+            with lock:
+                for event in events:
+                    if isinstance(event, TokenDelta):
+                        stream.setdefault(event.request_id, []).append(event.token_id)
+                    elif isinstance(event, RequestFinished):
+                        done[event.request_id] = True
+
+        core.set_event_sink(sink)
+        rebuilds = 0
+        from astrai.inference.worker import model_runner as mr
+
+        orig_build = mr._build_frequency_counts
+
+        def counted_build(logits, requests):
+            nonlocal rebuilds
+            rebuilds += 1
+            return orig_build(logits, requests)
+
+        core.start()
+        try:
+            with patch.object(mr, "_build_frequency_counts", side_effect=counted_build):
+                rids = [
+                    core.add_request(
+                        p,
+                        max_tokens=10,
+                        temperature=0.0,
+                        frequency_penalty=1.5,
+                        rep_window=8,
+                        generation_config={"eos_token_id": []},
+                    )
+                    for p in prompts
+                ]
+                deadline = time.time() + 30
+                while time.time() < deadline:
+                    with lock:
+                        if all(done.get(rid) for rid in rids):
+                            break
+                    time.sleep(0.01)
+                assert all(done.get(rid) for rid in rids)
+                return [stream[rid] for rid in rids], rebuilds
+        finally:
+            core.stop()
+
+    sync_tokens, sync_rebuilds = run_online(enable_overlap=False)
+    overlap_tokens, overlap_rebuilds = run_online(enable_overlap=True)
+    assert overlap_tokens == sync_tokens
+    assert all(len(seq) == 10 for seq in overlap_tokens)
+    # 10 tokens = 1 prefill + 9 decode steps; steady-state decode builds counts
+    # once for the decode batch instead of rebuilding on all 9 decode steps.
+    assert sync_rebuilds <= 4
+    assert overlap_rebuilds <= 4
+
+
 def test_stop_leaves_state_intact_when_loop_does_not_drain():
     """stop() must not clear queues under a live loop (KV double-free race).
 

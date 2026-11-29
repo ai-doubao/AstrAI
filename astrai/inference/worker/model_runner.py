@@ -122,12 +122,13 @@ class DecodeSteadyState:
     params and request signature are reused; only positions advance by 1.
     ``last_tokens`` keeps that step's sampled ids on-device so the next
     step with an unchanged signature can fill ``input_ids`` via a
-    device-to-device copy.
+    device-to-device copy and update ``freq_counts`` in place.
     """
 
     task_sig: Any
     sampling_info: SamplingBatchInfo
     last_tokens: Optional[Tensor] = None
+    freq_counts: Optional[Tensor] = None
 
 
 def _build_sampling_batch_info(
@@ -169,6 +170,29 @@ def _build_sampling_batch_info(
         freq_penalties=freq_penalties,
         meta=meta,
     )
+
+
+def _build_frequency_counts(logits: Tensor, requests: List[ExecutionRequest]) -> Tensor:
+    """Assemble per-row token occurrence counts from host histories."""
+    vocab = logits.size(-1)
+    # Encode each token's request row; ragged histories need no padding.
+    indices = torch.tensor(
+        [
+            row * vocab + token
+            for row, request in enumerate(requests)
+            for token in (
+                request.prompt_ids[-request.sampling.rep_window :] + request.output_ids
+            )
+        ],
+        dtype=torch.long,
+        device="cpu",
+    ).to(logits.device, non_blocking=True)
+    counts = torch.zeros(logits.shape, dtype=torch.float32, device=logits.device)
+    if indices.numel():
+        counts.view(-1).index_add_(
+            0, indices, torch.ones_like(indices, dtype=counts.dtype)
+        )
+    return counts
 
 
 class GPUModelRunner:
@@ -484,12 +508,17 @@ class GPUModelRunner:
             if cache_valid
             else _build_sampling_batch_info(requests, self.device)
         )
-        if info.meta.has_freq and pending_same_batch:
-            # Frequency penalty subtracts per-token counts computed from the
-            # host history (prompt tail + full output). With a pending step
-            # in flight the histories are one step behind the device relay,
-            # so the penalty would be computed against the wrong prefix.
+        can_relay_freq = (
+            cache_valid
+            and cached.freq_counts is not None
+            and cached.last_tokens is not None
+        )
+        if info.meta.has_freq and pending_same_batch and not can_relay_freq:
+            # Frequency penalty requires either up-to-date host histories or a
+            # valid on-device count tensor from the previous steady-state step.
             return None
+        prev_tokens = cached.last_tokens if can_relay_freq else None
+        prev_counts = cached.freq_counts if can_relay_freq else None
         kv_cache = ws.bind(self.pool, requests)
         self._decode_cache = DecodeSteadyState(task_sig, info)
 
@@ -521,11 +550,39 @@ class GPUModelRunner:
                 )
             logits = outputs["logits"]
 
+        counts = None
+        if info.meta.has_freq:
+            if (
+                prev_counts is not None
+                and prev_tokens is not None
+                and prev_counts.ndim == 2
+                and prev_counts.shape == logits.shape
+                and prev_counts.device == logits.device
+            ):
+                # Increment on-device counts with the previous step's sampled
+                # tokens so steady-state decode avoids rebuilding from host and
+                # stays valid while the previous step is still in flight.
+                with torch.inference_mode():
+                    prev_counts.scatter_add_(
+                        1,
+                        prev_tokens.long().unsqueeze(1),
+                        prev_counts.new_ones((b, 1)),
+                    )
+                counts = prev_counts
+            else:
+                counts = _build_frequency_counts(logits, requests)
+
         pending = self._submit_sample(
-            logits, requests, return_logprobs, info=info, plan=plan
+            logits,
+            requests,
+            return_logprobs,
+            info=info,
+            plan=plan,
+            frequency_counts=counts,
         )
         self._result_ring.post(pending)
         self._decode_cache.last_tokens = pending.tokens
+        self._decode_cache.freq_counts = counts
         self._pending = pending
         return pending
 
@@ -537,6 +594,7 @@ class GPUModelRunner:
         info: Optional[SamplingBatchInfo] = None,
         *,
         plan: SchedulerOutput,
+        frequency_counts: Optional[Tensor] = None,
     ) -> PendingExecution:
         """Sample from ``logits`` into a :class:`PendingExecution`.
 
@@ -545,28 +603,9 @@ class GPUModelRunner:
         pending step instead of being resolved to host lists.
         """
         info = info or _build_sampling_batch_info(requests, self.device)
-        counts = None
-        if info.meta.has_freq:
-            vocab = logits.size(-1)
-            # Encode each token's request row; ragged histories need no padding.
-            indices = torch.tensor(
-                [
-                    row * vocab + token
-                    for row, request in enumerate(requests)
-                    for token in (
-                        request.prompt_ids[-request.sampling.rep_window :]
-                        + request.output_ids
-                    )
-                ],
-                dtype=torch.long,
-                device="cpu",
-            ).to(logits.device, non_blocking=True)
-            counts = torch.zeros(
-                logits.shape, dtype=torch.float32, device=logits.device
-            )
-            counts.view(-1).index_add_(
-                0, indices, torch.ones_like(indices, dtype=counts.dtype)
-            )
+        counts = frequency_counts
+        if info.meta.has_freq and counts is None:
+            counts = _build_frequency_counts(logits, requests)
 
         # Stateless per-request/per-position streams survive request reordering,
         # worker repartitioning and scheduler compaction without touching global RNG.
